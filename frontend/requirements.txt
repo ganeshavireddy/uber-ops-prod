@@ -1,0 +1,11 @@
+streamlit
+pandas
+numpy
+pydeck
+altair
+requests
+redis
+scikit-learn
+langchain
+langchain-groq
+pytz

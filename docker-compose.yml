@@ -1,0 +1,45 @@
+version: '3.8'
+
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    networks:
+      - uber-net
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8501:8501"
+    environment:
+      - BACKEND_URL=http://backend:8000
+      - REDIS_HOST=redis
+      - GROQ_API_KEY=${GROQ_API_KEY}
+    depends_on:
+      - backend
+      - redis
+    networks:
+      - uber-net
+
+  data_worker:
+    build: ./data_worker
+    environment:
+      - TOMTOM_KEY=${TOMTOM_KEY}
+      - TICKETMASTER_KEY=${TICKETMASTER_KEY}
+      - REDIS_HOST=redis
+    depends_on:
+      - redis
+    networks:
+      - uber-net
+
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+    networks:
+      - uber-net
+
+networks:
+  uber-net:
+    driver: bridge
