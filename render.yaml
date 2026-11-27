@@ -1,38 +1,56 @@
 services:
-  # 1. THE BACKEND (FastAPI)
   - type: web
     name: uber-ops-backend
     runtime: docker
-    rootDir: backend
+    dockerfilePath: backend/Dockerfile.render
     plan: free
+    healthCheckPath: /health
     envVars:
       - key: PORT
         value: 8000
+      - key: ENABLE_SEMANTIC_RAG
+        value: "false"
+      - key: REQUIRE_AUTH
+        value: "false"
       - key: REDIS_HOST
         fromService:
           type: redis
           name: uber-ops-redis
           property: host
+      - key: REDIS_PORT
+        fromService:
+          type: redis
+          name: uber-ops-redis
+          property: port
       - key: GROQ_API_KEY
         sync: false
 
-  # 2. THE FRONTEND (Streamlit)
   - type: web
     name: uber-ops-frontend
     runtime: docker
-    rootDir: frontend
+    dockerfilePath: frontend/Dockerfile
     plan: free
     envVars:
       - key: PORT
         value: 8501
       - key: BACKEND_URL
-        value: http://uber-ops-backend:8000
-      # --- THE FIX: ADD KEY HERE TOO ---
+        fromService:
+          type: web
+          name: uber-ops-backend
+          property: hostport
+      - key: REDIS_HOST
+        fromService:
+          type: redis
+          name: uber-ops-redis
+          property: host
+      - key: REDIS_PORT
+        fromService:
+          type: redis
+          name: uber-ops-redis
+          property: port
       - key: GROQ_API_KEY
         sync: false
-      # ---------------------------------
 
-  # 3. THE DATABASE (Redis)
   - type: redis
     name: uber-ops-redis
     plan: free

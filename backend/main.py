@@ -1,53 +1,93 @@
-import datetime
 import os
-from typing import List
-import joblib
-import numpy as np
-import pandas as pd
-import pytz
-from fastapi import FastAPI, HTTPException
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from typing import List
 
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+# Load root .env automatically when running locally
 try:
-    from src.train_enhanced_model import FEATURE_COLUMNS, train_model
-except ImportError:
-    train_model = None
-    FEATURE_COLUMNS = [
-        "PULocationID",
-        "hour",
-        "hour_sin",
-        "hour_cos",
-        "day_of_week",
-        "is_weekend",
-        "traffic_congestion",
-        "weather_main_Rain",
-        "active_events",
-    ]
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(ROOT_DIR, ".env"))
+except Exception:
+    pass
 
-app = FastAPI(title="Uber Ops Backend")
+from backend.core.config import get_settings
+from backend.core.logging_config import logger, request_id_ctx
+from backend.database.session import init_db
+from backend.routes import agent, analytics, fleet, monitoring, predictions, rag
+from backend.services.demand_service import demand_service
 
-BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "model.pkl")
-
-if not os.path.exists(MODEL_PATH):
-    print("⚠️ Model file not found (Clean Deployment Detected). Training baseline model...")
-    if train_model:
-        try:
-            train_model(model_path=MODEL_PATH)
-        except Exception as e:
-            print(f"❌ CRITICAL ERROR: Could not train model: {e}")
-    else:
-        print("❌ CRITICAL: Training script not found. Model cannot be generated.")
-
-try:
-    model = joblib.load(MODEL_PATH)
-    print(f"🚀 System Online: Model loaded from {MODEL_PATH}")
-except Exception as e:
-    print(f"❌ Failed to load model: {e}")
-    model = None
+settings = get_settings()
 
 
-class PredictionRequest(BaseModel):
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    demand_service.load_or_train_model()
+    logger.info("Uber Ops AI Backend initialized (DB + ML model ready).")
+    yield
+
+
+app = FastAPI(
+    title=settings.app_name,
+    version=settings.app_version,
+    description="Agentic AI-powered NYC Ride-Hailing Operations Backend",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in settings.cors_origins.split(",")] if settings.cors_origins != "*" else ["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def correlation_id_middleware(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    token = request_id_ctx.set(req_id)
+    try:
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = req_id
+        return response
+    finally:
+        request_id_ctx.reset(token)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled exception on {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal server error",
+            "request_id": request_id_ctx.get("-"),
+        },
+    )
+
+
+# Mount modular v1 & monitoring routers
+app.include_router(monitoring.router)
+app.include_router(predictions.router)
+app.include_router(fleet.router)
+app.include_router(analytics.router)
+app.include_router(rag.router)
+app.include_router(agent.router)
+
+
+# -------------------- BACKWARD-COMPATIBLE LEGACY ENDPOINTS --------------------
+
+class LegacyPredictionRequest(BaseModel):
     location_id: int
     hour: int
     traffic: float
@@ -56,64 +96,38 @@ class PredictionRequest(BaseModel):
     day_of_week: int = -1
 
 
-class BatchPredictionRequest(BaseModel):
-    items: List[PredictionRequest]
-
-
-def _build_feature_df(items: List[PredictionRequest]) -> pd.DataFrame:
-    nyc_now = datetime.datetime.now(pytz.timezone("America/New_York"))
-    rows = []
-    for req in items:
-        dow = req.day_of_week if 0 <= req.day_of_week <= 6 else nyc_now.weekday()
-        is_weekend = 1 if dow >= 5 else 0
-        is_rain = 1 if req.weather.strip().lower() in {"rain", "snow", "storm", "mist"} else 0
-        rows.append(
-            {
-                "PULocationID": int(req.location_id),
-                "hour": int(req.hour),
-                "hour_sin": float(np.sin(2 * np.pi * req.hour / 24.0)),
-                "hour_cos": float(np.cos(2 * np.pi * req.hour / 24.0)),
-                "day_of_week": int(dow),
-                "is_weekend": int(is_weekend),
-                "traffic_congestion": float(req.traffic),
-                "weather_main_Rain": int(is_rain),
-                "active_events": int(req.events),
-            }
-        )
-    return pd.DataFrame(rows)[FEATURE_COLUMNS]
+class LegacyBatchPredictionRequest(BaseModel):
+    items: List[LegacyPredictionRequest]
 
 
 @app.get("/")
-def health_check():
-    """Simple health check to verify backend is running."""
-    return {"status": "active", "model_loaded": model is not None}
+def legacy_health_check():
+    """Backward-compatible root health check."""
+    return {"status": "active", "model_loaded": demand_service.is_model_loaded}
 
 
 @app.post("/predict")
-def predict_demand(request: PredictionRequest):
-    """Predicts ride demand for a single zone and hour."""
-    if not model:
-        raise HTTPException(status_code=500, detail="Model is not loaded.")
-
+def legacy_predict_demand(request: LegacyPredictionRequest):
+    """Backward-compatible single-zone prediction endpoint."""
     try:
-        input_data = _build_feature_df([request])
-        prediction = model.predict(input_data)
-        return {"prediction": max(1, int(round(prediction[0])))}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
+        res = demand_service.predict_zone(
+            location_id=request.location_id,
+            hour=request.hour,
+            traffic=request.traffic,
+            weather=request.weather,
+            events=request.events,
+            day_of_week=request.day_of_week,
+        )
+        return {"prediction": res["prediction"]}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}")
 
 
 @app.post("/predict/batch")
-def predict_demand_batch(request: BatchPredictionRequest):
-    """Batch prediction endpoint for zone heatmaps and 24-hour forecasts."""
-    if not model:
-        raise HTTPException(status_code=500, detail="Model is not loaded.")
-    if not request.items:
-        return {"predictions": []}
-
+def legacy_predict_batch(request: LegacyBatchPredictionRequest):
+    """Backward-compatible batch prediction endpoint."""
     try:
-        input_data = _build_feature_df(request.items)
-        preds = model.predict(input_data)
-        return {"predictions": [max(1, int(round(p))) for p in preds]}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Batch prediction failed: {str(e)}")
+        preds = demand_service.predict_batch([item.model_dump() for item in request.items])
+        return {"predictions": preds}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Batch prediction failed: {exc}")

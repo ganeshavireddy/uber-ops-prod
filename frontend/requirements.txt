@@ -9,3 +9,5 @@ scikit-learn
 langchain
 langchain-groq
 pytz
+python-dotenv
+rank-bm25

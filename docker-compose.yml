@@ -1,35 +1,21 @@
 version: '3.8'
 
 services:
-  backend:
-    build: ./backend
-    ports:
-      - "8000:8000"
-    networks:
-      - uber-net
-
-  frontend:
-    build: ./frontend
-    ports:
-      - "8501:8501"
+  postgres:
+    image: postgres:16-alpine
     environment:
-      - BACKEND_URL=http://backend:8000
-      - REDIS_HOST=redis
-      - GROQ_API_KEY=${GROQ_API_KEY}
-    depends_on:
-      - backend
-      - redis
-    networks:
-      - uber-net
-
-  data_worker:
-    build: ./data_worker
-    environment:
-      - TOMTOM_KEY=${TOMTOM_KEY}
-      - TICKETMASTER_KEY=${TICKETMASTER_KEY}
-      - REDIS_HOST=redis
-    depends_on:
-      - redis
+      - POSTGRES_DB=uber_ops
+      - POSTGRES_USER=uber_ops
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-uber_ops_pass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uber_ops"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks:
       - uber-net
 
@@ -37,8 +23,116 @@ services:
     image: redis:alpine
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks:
       - uber-net
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://uber_ops:${POSTGRES_PASSWORD:-uber_ops_pass}@postgres:5432/uber_ops
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - OPS_API_KEY=${OPS_API_KEY:-uber-ops-dev-key}
+      - JWT_SECRET=${JWT_SECRET:-uber-ops-local-jwt-secret-change-in-prod}
+      - MCP_SERVER_URL=http://mcp-server:8090/mcp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - uber-net
+
+  mcp-server:
+    build:
+      context: .
+      dockerfile: mcp_server/Dockerfile
+    ports:
+      - "8090:8090"
+    environment:
+      - OPS_BACKEND_URL=http://backend:8000
+      - OPS_API_KEY=${OPS_API_KEY:-uber-ops-dev-key}
+      - REDIS_HOST=redis
+      - MCP_TRANSPORT=streamable-http
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8090
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - uber-net
+
+  ai-agent-service:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    ports:
+      - "8002:8002"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://uber_ops:${POSTGRES_PASSWORD:-uber_ops_pass}@postgres:5432/uber_ops
+      - REDIS_HOST=redis
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - OPS_API_KEY=${OPS_API_KEY:-uber-ops-dev-key}
+      - MCP_SERVER_URL=http://mcp-server:8090/mcp
+    depends_on:
+      backend:
+        condition: service_healthy
+      mcp-server:
+        condition: service_started
+    networks:
+      - uber-net
+
+  data_worker:
+    build: ./data_worker
+    environment:
+      - TOMTOM_KEY=${TOMTOM_KEY:-}
+      - TICKETMASTER_KEY=${TICKETMASTER_KEY:-}
+      - REDIS_HOST=redis
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - uber-net
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "8501:8501"
+    environment:
+      - BACKEND_URL=http://backend:8000
+      - REDIS_HOST=redis
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - OPS_API_KEY=${OPS_API_KEY:-uber-ops-dev-key}
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - uber-net
+
+volumes:
+  postgres_data:
 
 networks:
   uber-net:

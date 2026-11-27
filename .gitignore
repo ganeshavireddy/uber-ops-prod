@@ -3,6 +3,10 @@ backend/model.pkl
 backend/feature_names.pkl
 backend/outputs/
 
+# Local SQLite database & evaluation artifacts
+*.db
+uber_ops.db*
+
 # Environment & secrets
 .env
 
@@ -13,3 +17,4 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.hf_cache/
