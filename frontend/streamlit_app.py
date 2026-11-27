@@ -11,6 +11,25 @@ import os
 import pytz
 from sklearn.cluster import KMeans
 
+
+def _load_local_env():
+    """Load root .env into os.environ for local runs if variables are not already set."""
+    env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+    if not os.path.exists(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key, val = key.strip(), val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+_load_local_env()
+
 # ---------------------------------------------------------------------
 # 0. CONFIG & CONNECTIONS
 # ---------------------------------------------------------------------
