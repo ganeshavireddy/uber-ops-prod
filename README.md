@@ -4,34 +4,134 @@ An agentic AI-powered **NYC Ride-Hailing Operations Command Center** built on to
 
 ---
 
-## Architecture Overview
+## Live Deployment (Render)
 
-See [docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md) and [docs/ARCHITECTURE_AUDIT.md](docs/ARCHITECTURE_AUDIT.md) for full technical details.
+| Service | Live URL | Notes |
+| :--- | :--- | :--- |
+| **Streamlit Command Center (7 Views)** | https://uber-ops-frontend-3voi.onrender.com/ | Interactive PyDeck heatmap, 24h forecast, Fleet/Surge Intelligence, AI Co-Pilot, Incident & Evaluation Centers |
+| **FastAPI Backend API** | https://uber-ops-backend-uosf.onrender.com/ | Health check (`/`), `/health`, `/ready`, `/metrics`, `/api/v1/*` |
+| **Swagger / OpenAPI Docs** | https://uber-ops-backend-uosf.onrender.com/docs | Interactive API documentation & schema explorer |
+
+> *Note: Hosted on Render's Free tier—services spin down after ~15 minutes of inactivity, so the first request after sleep can take ~30–50 seconds to wake.*
+
+---
+
+## System Architecture
+
+See [docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md) and [docs/ARCHITECTURE_AUDIT.md](docs/ARCHITECTURE_AUDIT.md) for deep technical details.
+
+### End-to-End Platform Architecture
 
 ```text
-+-------------------------------------------------------------------------+
-|                   Streamlit Command Center (7 Views)                    |
-|  Command | Demand | Fleet | Surge | AI Co-Pilot | Incidents | AI Eval   |
-+-------------------------------------------------------------------------+
-                                    |
-                                    v
-+-------------------------------------------------------------------------+
-|                    FastAPI Modular Gateway (/api/v1/*)                  |
-|  Predictions | Fleet Optimizer | Analytics | Hybrid RAG | LangGraph API |
-+------------------+----------------------------------+-------------------+
-                   |                                  |
-                   v                                  v
-+-----------------------------------+  +----------------------------------+
-|   LangGraph Multi-Agent Engine    |  |   MCPServer (mcp 2.x, 16 Tools)  |
-|  Supervisor -> 5 Specialist Agents|<>|  5 nyc:// Resources | 4 Prompts  |
-+-----------------------------------+  +----------------------------------+
-                   |                                  |
-                   v                                  v
-+-----------------------------------+  +----------------------------------+
-|  PostgreSQL / SQLite (SQLAlchemy) |  |  Redis Cache + Data Worker       |
-|  Conversations, Fleet, Evals, Logs|  |  Open-Meteo, TomTom, Ticketmaster|
-+-----------------------------------+  +----------------------------------+
++----------------------------------------------------------------------------------+
+|                    Streamlit Command Center (frontend:8501)                      |
+|  1. Command Center   2. Demand Intelligence   3. Fleet Intelligence              |
+|  4. Surge Intelligence   5. AI Ops Co-Pilot   6. Incident Center   7. AI Eval    |
++----------------------------------------+-----------------------------------------+
+                                         | HTTPS / REST (X-API-Key / JWT)
+                                         v
++----------------------------------------------------------------------------------+
+|                     FastAPI Modular Gateway (backend:8000)                       |
+|  Auth & RBAC | Rate Limiter | Request-ID Tracing | Centralized Error Handling    |
+|  Routers: /api/v1/{predictions, forecasts, fleet, analytics, rag, agent}         |
++---------------+------------------------+-------------------------+---------------+
+                |                        |                         |
+                v                        v                         v
++-------------------------------+ +---------------------+ +------------------------+
+|  ML & Optimization Services   | | LangGraph Multi-    | | Persistence & Cache    |
+|  - RandomForestRegressor      | | Agent Orchestrator  | | - PostgreSQL / SQLite  |
+|  - 36 NYC Taxi Zones          | | - Supervisor Agent  | |   (Conversations,      |
+|  - FleetOptimizer (SciPy LP / | | - 5 Specialist      | |    Incidents, Fleet,   |
+|    Greedy, Human-Approval)    | |   Agents (Cond.     | |    Tool Logs, Evals)   |
++-------------------------------+ |   Routing & Memory) | | - Redis (live_metrics, |
+                                  +----------+----------+ |   Forecasts, Limits)   |
+                                             |            +-----------^------------+
+                                             | MCP Protocol           | Polls 15m
+                                             v                        |
+                                  +---------------------+ +-----------+------------+
+                                  | MCPServer (mcp 2.x) | | Background Data Worker |
+                                  | - 16 Typed Tools    | | - Open-Meteo (Weather) |
+                                  | - 5 nyc:// Resources| | - TomTom (Traffic)     |
+                                  | - 4 Prompt Templates| | - Ticketmaster (Events)|
+                                  +---------------------+ +------------------------+
 ```
+
+### Multi-Agent LangGraph Orchestration Flow
+
+```text
+User Query (with session_id)
+   │
+   ▼
+[Supervisor Plan Node] ──(prompt injection / off-topic?)──► Safe Refusal / Block
+   │
+   ▼ (Intent Classification → Select ONLY relevant specialist agents)
+   ├──► [Weather & Traffic Agent] ──► MCP: get_live_weather, get_live_traffic, get_active_events
+   ├──► [Demand Intelligence Agent] ─► MCP: get_citywide_demand, identify_demand_hotspots, get_24h_forecast
+   ├──► [Fleet Optimization Agent] ──► MCP: get_fleet_status, recommend_fleet_rebalance (SciPy LP / Greedy)
+   ├──► [Revenue Intelligence Agent] ► MCP: calculate_surge, estimate_hourly_revenue
+   └──► [Operations Knowledge Agent] ► Hybrid RAG + MCP: search_ops_knowledge
+   │
+   ▼
+[Supervisor Aggregate Node]
+   ├──► Groq Llama 3.3 70B synthesis (or deterministic grounded fallback)
+   ├──► Citation & Numeric Grounding Validation
+   └──► OpsStructuredReport + Persisted DB Conversation & Tool Logs
+```
+
+---
+
+## Hybrid RAG Architecture (`ai_engine/rag/`)
+
+The **AI Operations Co-Pilot** uses a two-source Hybrid Retrieval-Augmented Generation pipeline that grounds every answer in **static NYC operational SOPs** and **live real-time telemetry/forecasts**:
+
+```text
+User Query + Live Context (Zone, Hour, Weather, Traffic, Events, Demand)
+   │
+   ├──► [1. Query Understanding & Security Guard]
+   │       Sanitize input, detect prompt-injection patterns, enrich query with
+   │       active pickup zone, weather, and congestion state.
+   │
+   ├──► [2. Parallel Hybrid Retrieval (13 Operational Documents)]
+   │       ├── Dense Semantic Path: Sentence Transformers (`all-MiniLM-L6-v2`) + FAISS (`IndexFlatIP`)
+   │       │   *(Automatically switches to TF-IDF cosine similarity when `ENABLE_SEMANTIC_RAG=false`)*
+   │       └── Sparse Lexical Path: BM25 (`BM25Okapi`) keyword scoring
+   │
+   ├──► [3. Reciprocal Rank Fusion (RRF) + Operational-State Boosting]
+   │       RRF(k=60) fuses Dense + BM25 rankings, applies metadata filters (`category`),
+   │       deduplicates by doc ID, and boosts critical active conditions:
+   │         • Traffic ≥ 75%       → boosts `sop-high-traffic`
+   │         • Rain / Snow / Storm → boosts `sop-weather-safety` & `sop-surge-pricing`
+   │         • Events ≥ 3          → boosts `sop-events-dispatch`
+   │         • Zone match          → boosts matching NYC Zone Playbook
+   │
+   ├──► [4. Dynamic Live Context Injection & Compression]
+   │       Generates `live-telemetry` and `live-hotspots` context documents from
+   │       verified ML predictions and Redis/Open-Meteo data; extracts top sentences.
+   │
+   ├──► [5. Grounded LLM Generation (`ai_engine/llm/`)]
+   │       Wraps user input and retrieved docs in `<UNTRUSTED_*>` delimiters alongside
+   │       `<VERIFIED_TELEMETRY_AND_TOOLS>`, calling Groq `llama-3.3-70b-versatile`
+   │       with retries, timeouts, and deterministic grounded fallback.
+   │
+   └──► [6. Citation & Numerical Grounding Validator (`citation_validator.py`)]
+           Verifies cited SOP IDs (`[sop-*]`) exist in retrieved context and checks
+           numbers in the response against verified tool/telemetry outputs.
+```
+
+### Operational Knowledge Base (13 Documents)
+1. `sop-surge-pricing` — Dynamic Surge Pricing & Driver Incentive Protocol
+2. `sop-high-traffic` — High Congestion (>75%) Routing & Staging SOP
+3. `sop-weather-safety` — Inclement Weather Operations (Rain, Snow, Storm)
+4. `zone-airports` — Airport Operations: JFK (#132), LaGuardia (#138), Newark (#1)
+5. `zone-midtown` — Midtown Core: Times Square (#230), Midtown (#161–164)
+6. `zone-downtown-fidi` — Lower Manhattan: FiDi (#87, #88), WTC (#261), TriBeCa (#231), Battery Park (#12, #13)
+7. `zone-nightlife-villages` — Nightlife & Dining Hubs: East/West Village (#79, #249), Alphabet City (#4), Chelsea (#68)
+8. `zone-outer-boroughs-uptown` — Uptown & Outer Boroughs: UES (#236, #237), Harlem (#42), Astoria (#7), Brooklyn/Crown Heights (#40, #61)
+9. `sop-events-dispatch` — Major Events & Ticketmaster Surge Dispatch Protocol
+10. `sop-fleet-balancing` — Fleet Capacity & Supply-Demand Rebalancing Guide
+11. `sop-driver-utilization` — Driver Utilization & Deadhead Minimization Playbook
+12. `sop-emergency-response` — Emergency Response, Bridge/Tunnel Closures & Transit Outages
+13. `sop-revenue-optimization` — Revenue Optimization & Pricing Scenario Guidelines
 
 ---
 
@@ -46,24 +146,27 @@ uber-ops-prod/
 │   ├── evaluation/   # 10 deterministic eval scenarios, metrics & runner
 │   └── mcp_client.py # MCP ClientSession (stdio & streamable-http) + DB tool logging
 ├── backend/
-│   ├── main.py       # FastAPI entrypoint, correlation IDs, legacy + /api/v1/* routers
-│   ├── core/         # Settings, JSON correlation logger, API key/JWT auth, rate limiter
-│   ├── database/     # SQLAlchemy models, session (Postgres/SQLite WAL), Alembic migrations
-│   ├── routes/       # predictions, fleet, analytics, rag, agent, monitoring routers
-│   ├── schemas/      # Pydantic v2 request/response contracts
-│   ├── services/     # demand_service, fleet_optimizer, telemetry_service, analytics_service, zones
-│   └── src/          # ML training pipeline (train_enhanced_model.py) & offline helpers
+│   ├── main.py                  # FastAPI entrypoint, correlation IDs, legacy + /api/v1/* routers
+│   ├── core/                    # Settings, JSON correlation logger, API key/JWT auth, rate limiter
+│   ├── database/                # SQLAlchemy models, session (Postgres/SQLite WAL), Alembic migrations
+│   ├── routes/                  # predictions, fleet, analytics, rag, agent, monitoring routers
+│   ├── schemas/                 # Pydantic v2 request/response contracts
+│   ├── services/                # demand_service, fleet_optimizer, telemetry_service, analytics_service, zones
+│   ├── src/                     # ML training pipeline (train_enhanced_model.py) & offline helpers
+│   ├── Dockerfile               # Full Docker image (includes sentence-transformers & FAISS)
+│   ├── Dockerfile.render        # Lightweight Render Free-tier Docker image
+│   └── requirements-render.txt  # Render Free-tier dependency list (BM25 + TF-IDF + RRF)
 ├── mcp_server/
 │   ├── server.py     # Dedicated MCPServer (stdio / streamable-http on port 8090)
 │   ├── tools/        # 16 typed Demand, Weather/Traffic, Fleet, Financial & RAG tools
 │   └── resources/    # 5 nyc:// resources & 4 MCP prompt templates
 ├── frontend/
-│   ├── streamlit_app.py            # 7-tab Command Center + sidebar controls & quick chat
-│   ├── components/api_client.py    # Backend/Redis client with circuit breaker & fallback
+│   ├── streamlit_app.py              # 7-tab Command Center + sidebar controls & quick chat
+│   ├── components/api_client.py      # Backend/Redis client with circuit breaker & fallback
 │   ├── components/dashboard_views.py # All 7 dashboard section renderers
-│   ├── chat_interface.py           # Sidebar RAG Co-Pilot orchestration
-│   ├── rag_engine.py               # Hybrid RAG wrapper (ai_engine + TF-IDF fallback)
-│   └── ops_knowledge_base.py       # Base 10 NYC operational playbooks
+│   ├── chat_interface.py             # Sidebar RAG Co-Pilot orchestration
+│   ├── rag_engine.py                 # Hybrid RAG wrapper (ai_engine + TF-IDF fallback)
+│   └── ops_knowledge_base.py         # Base 10 NYC operational playbooks
 ├── data_worker/
 │   └── worker.py     # 15-min background Open-Meteo, TomTom & Ticketmaster poller -> Redis
 ├── tests/
@@ -77,17 +180,6 @@ uber-ops-prod/
 ├── render.yaml
 └── .env.example
 ```
-
----
-
-## Key Capabilities
-
-- **36 NYC Taxi Zone Demand Forecasting**: `RandomForestRegressor` predicting single-zone, batch, 24-hour curves, and citywide hotspots (`/api/v1/predictions/*`, `/api/v1/forecasts/24h`, plus backward-compatible `/predict` and `/predict/batch`).
-- **Intelligent Fleet Optimizer (`backend/services/fleet_optimizer.py`)**: Computes demand-to-driver ratios, separates ML demand from explicitly labeled simulated driver availability, recommends rebalancing via **SciPy LP (`linprog`)** or **Greedy** allocation, and enforces `requires_human_approval = True`.
-- **Hybrid RAG (`ai_engine/rag/`)**: Combines Sentence Transformers (`all-MiniLM-L6-v2`) + FAISS + BM25 (`rank_bm25`) + Reciprocal Rank Fusion (RRF) + operational-state boosting + citation/numerical validation across 13 NYC operational playbooks (with automatic `BM25 + TF-IDF + RRF` fallback when `ENABLE_SEMANTIC_RAG=false` or offline).
-- **Dedicated MCP Server (`mcp_server/`)**: Official `mcp 2.x` `MCPServer` exposing 16 typed tools, 5 `nyc://` resources, and 4 prompt templates over `stdio` or `streamable-http`.
-- **LangGraph Multi-Agent Supervisor (`ai_engine/agents/`)**: Conditionally routes queries across Weather/Traffic, Demand Intelligence, Fleet Optimization, Revenue Intelligence, and Operations Knowledge agents with `session_id`-isolated conversation memory.
-- **AI Evaluation Center (`ai_engine/evaluation/`)**: 10 deterministic test scenarios measuring retrieval precision/recall, numeric faithfulness, answer relevance, MCP tool accuracy, latency, token usage, cost, fallback rate, and cross-session memory isolation.
 
 ---
 
@@ -194,6 +286,6 @@ Copy [.env.example](.env.example) to `.env`:
 
 ## Free-Tier Cloud Deployment Notes
 
-- [render.yaml](render.yaml) configures free-tier `uber-ops-backend`, `uber-ops-frontend`, and `uber-ops-redis`.
-- Free-tier web services sleep after inactivity (cold starts take ~30–60s) and have tight memory limits; set `ENABLE_SEMANTIC_RAG=false` if needed so `HybridRAGRetriever` uses lightweight `BM25 + TF-IDF + RRF` without loading `torch`.
+- [render.yaml](render.yaml) configures free-tier `uber-ops-backend` (using `backend/Dockerfile.render`), `uber-ops-frontend` (`frontend/Dockerfile`), and `uber-ops-redis`.
+- Free-tier web services sleep after inactivity (cold starts take ~30–50s) and have a 512 MB RAM cap; `Dockerfile.render` sets `ENABLE_SEMANTIC_RAG=false` so `HybridRAGRetriever` uses lightweight `BM25 + TF-IDF + RRF` without loading `torch`.
 - Persistent PostgreSQL, `mcp-server`, and `data_worker` require paid background worker/DB tiers on Render or full `docker compose up` locally/on a VM.
